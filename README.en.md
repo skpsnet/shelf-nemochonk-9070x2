@@ -6,6 +6,12 @@ This repository is a fork of [kusuriya-labs/shelf](https://github.com/kusuriya-l
 
 All core Shelf inference infrastructure and EXL3-INT8 design are credited to the upstream authors ([kusuriya-labs](https://github.com/kusuriya-labs) — **CopenDeCamp**, **jyohukuchan**). For general Shelf features, supported models, and full documentation, refer to the [upstream README](https://github.com/kusuriya-labs/shelf#readme).
 
+## Benchmark Metrics
+
+- `pf4k`: Prefill throughput on a 4K-class prompt (6,009 tokens measured)
+- `dec3`: Mean decode throughput across 3 short prompts (English / Japanese / Code)
+- `64K Prefill / Decode`: Prefill and decode throughput at 64K context (60,384 tokens measured)
+
 ## Fork Changes
 
 1. **Expert Offload (TP=2, EXL3-INT8)**
@@ -16,7 +22,7 @@ All core Shelf inference infrastructure and EXL3-INT8 design are credited to the
 2. **AVX-512 CPU Split MoE (Cold Expert CPU Compute + Hot MK Parity)**
    - **How it works**: Instead of streaming cold experts over PCIe to the GPUs, the CPU computes cold experts directly in host RAM (AVX-512 dequant + GEMV, 3-TU runtime ISA dispatch, disjoint L3/CCD `4T + 4T` pinning for TP=2) in parallel with GPU hot-expert execution (with MK offload kernel parity) within the same layer.
    - **Why it helps**: Avoids the PCIe transfer bottleneck and overlaps DDR5 memory bandwidth with GPU compute. This design was inspired by Pyroclast's idea and reimplemented from scratch for Shelf without reusing any code.
-   - **Observed impact**: **`+13.94%`** on `dec3` (114.41 → 130.36 tok/s) and **`+15.97%`** on `64K Decode` (103.56 → 120.10 tok/s; `+15.66%` in Q144 3x ABBA) vs explicit `gpu`.
+   - **Observed impact**: **`+13.94%`** on `dec3` (114.41 → 130.36 tok/s) and **`+15.97%`** on `64K Decode` (103.56 → 120.10 tok/s) vs explicit `gpu`.
 
 3. **N1 Fused `gdp_linear` Default ON**
    - **How it works**: Fixes a path where fused `gdp_linear` kernels were disabled under MoE offload (causing 448 separate kernel launches per round) and enables `split_k=1` fused decode by default, cutting launches to 64 per round (`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` to disable).
@@ -44,12 +50,9 @@ All core Shelf inference infrastructure and EXL3-INT8 design are credited to the
 - **Target Weights**: **NemoChonk Nano (`NemoChonk-Nano-95B-A7B-Preview`) EXL3-INT8** (Mistral 5 architecture)
 - **Out-of-Scope Models**: These optimizations target the `mistral5` backend only and **do not directly apply to other models such as Qwen Flash Next (`Qwen3.8-Flash-Next`) or Qwen4**.
 
-## Benchmarks (Queue 148 Final)
+## Benchmarks
 
 - **Setup**: RX 9070 XT (16 GB) + RX 9070 (16 GB) TP=2 (PCIe Gen5 x8 × 2), Ryzen 9 9950X3D (DDR5-5600), ROCm 10.1.0, Quiet / P2 / PPT 140W / Swap 0, `SHELF_MISTRAL5_DECODE_SPLIT=auto` with `SHELF_MISTRAL5_MOE_PROFILE` set, 3-run median.
-- **Metric Definitions**:
-  - `pf4k`: Prefill throughput on an ~6K-token (6,009-token) Japanese prompt.
-  - `dec3`: Mean decode throughput across 3 short prompts (English I/O, Japanese Raft, Python LRU).
 
 | Metric | `auto` (CPU Split ON) | Explicit `gpu` (GPU-only) | Delta |
 |---|---:|---:|---:|
