@@ -9,21 +9,33 @@ All core Shelf inference infrastructure and EXL3-INT8 design are credited to the
 ## Fork Changes
 
 1. **Expert Offload (TP=2, EXL3-INT8)**
-   - Host-RAM offload for cold Mistral 5 MoE experts with C4 automatic hot-expert VRAM budgeting (default `SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`).
-   - Opt-in expert frequency profile loading (active only when `SHELF_MISTRAL5_MOE_PROFILE` is explicitly set).
-2. **AVX-512 CPU Split MoE (Cold Expert CPU Compute + Hot MK Parity)**
-   - 3-translation-unit runtime ISA dispatch (`moe_avx2` / `moe_avx512` / dispatcher) with 3.5bpw (`rate_x2=7`) support.
-   - Disjoint L3/CCD pinning (`4T + 4T`) for TP=2 and hot-expert MK offload kernel parity under `DECODE_SPLIT=cpu`.
-3. **N1 Fused `gdp_linear` Default ON**
-   - Keeps fused `gdp_linear` decode (`split_k=1`) enabled under MoE offload (`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` to disable).
-4. **Conditional Default-ON (`SHELF_MISTRAL5_DECODE_SPLIT=auto`) & Contention Guard**
-   - Auto-enables CPU split decode only when full AVX-512 CPUID (`F/BW/DQ/VL/VNNI/VBMI`) is detected and startup MoE worker CPU load is `< 40%`.
-   - Safely falls back to GPU on non-AVX-512 CPUs, `SHELF_CPU_MOE_ISA=avx2`, or worker CPU contention. Set `SHELF_MISTRAL5_DECODE_SPLIT=gpu` to force GPU-only execution.
-5. **Online N-gram Draft**
-   - C2-gated Online N-gram variable draft (`k <= 8`, default ON via `SHELF_MISTRAL5_NGRAM=1`).
-6. **C5-light Toggle**
-   - Cold-expert Transparent Hugepage control (`SHELF_MISTRAL5_COLD_HUGEPAGE`, default `0` = `MADV_NOHUGEPAGE`, opt-in `=1`).
+   - **How it works**: NemoChonk Nano (EXL3-INT8 3.25bpw) weights are ~40 GiB and do not fit in 32 GB total VRAM (RX 9070 / 9070 XT 16 GB × 2). Frequently routed ("hot") experts stay resident in VRAM via C4 automatic budgeting (`SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`), while remaining ("cold") experts live in host RAM and are accessed on demand.
+   - **Why it helps**: Combining an expert frequency profile (`SHELF_MISTRAL5_MOE_PROFILE`) with per-layer non-uniform allocation concentrates VRAM on skewed layers and cuts host-RAM traffic.
+   - **Observed impact**: Raises decode VRAM hit rate from ~63.6% (uniform fallback) to ~**89.3%**, lifting `dec3` from ~96 to ~130 tok/s.
 
+2. **AVX-512 CPU Split MoE (Cold Expert CPU Compute + Hot MK Parity)**
+   - **How it works**: Instead of streaming cold experts over PCIe to the GPUs, the CPU computes cold experts directly in host RAM (AVX-512 dequant + GEMV, 3-TU runtime ISA dispatch, disjoint L3/CCD `4T + 4T` pinning for TP=2) in parallel with GPU hot-expert execution (with MK offload kernel parity) within the same layer.
+   - **Why it helps**: Avoids the PCIe transfer bottleneck and overlaps DDR5 memory bandwidth with GPU compute. This design was inspired by Pyroclast's idea and reimplemented from scratch for Shelf without reusing any code.
+   - **Observed impact**: **`+13.94%`** on `dec3` (114.41 → 130.36 tok/s) and **`+15.97%`** on `64K Decode` (103.56 → 120.10 tok/s; `+15.66%` in Q144 3x ABBA) vs explicit `gpu`.
+
+3. **N1 Fused `gdp_linear` Default ON**
+   - **How it works**: Fixes a path where fused `gdp_linear` kernels were disabled under MoE offload (causing 448 separate kernel launches per round) and enables `split_k=1` fused decode by default, cutting launches to 64 per round (`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` to disable).
+   - **Why it helps**: Eliminates fine-grained kernel launch and synchronization overhead on every decode step.
+   - **Observed impact**: ~**+10%** (`+9.95%` measured) on `dec3`.
+
+4. **Conditional Default-ON (`SHELF_MISTRAL5_DECODE_SPLIT=auto`) & Contention Guard**
+   - **How it works**: Enables CPU split decode automatically only when full AVX-512 CPUID (`F/BW/DQ/VL/VNNI/VBMI`) is detected and startup MoE worker CPU load is `< 40%`. Set `SHELF_MISTRAL5_DECODE_SPLIT=gpu` to force GPU-only execution.
+   - **Why it helps**: Forcing CPU split on AVX2-only CPUs actually regresses throughput (measured `dec3 -18.2%` / `64K -20.1%`), and competing CPU load on worker cores stalls decode; auto-gating prevents accidental slowdowns.
+   - **Observed impact**: Safely falls back to `gpu` on non-AVX-512 hosts, `SHELF_CPU_MOE_ISA=avx2`, or heavy contention without regression.
+
+5. **Online N-gram Draft**
+   - **How it works**: Pulls candidate continuations directly from the already-generated context (C2-gated variable length `k <= 8`, default ON via `SHELF_MISTRAL5_NGRAM=1`) instead of loading a separate draft model.
+   - **Why it helps**: Increases accepted tokens per round with zero extra VRAM on a tight 16 GB × 2 budget.
+   - **Observed impact**: Sustains ~**2.24–2.34 accepted tokens/round** with zero additional VRAM.
+
+6. **C5-light Toggle (Default OFF)**
+   - **How it works**: Experimental toggle (`SHELF_MISTRAL5_COLD_HUGEPAGE`) to switch cold-expert host memory between `MADV_NOHUGEPAGE` and Transparent Hugepages (THP).
+   - **Why / current status**: Intended to reduce TLB misses, but measured gains were too small and inconsistent to justify enabling; left **OFF by default (`0`)** as an opt-in diagnostic toggle.
 ## Requirements & Scope
 
 - **GPUs**: Dual AMD Radeon RX 9070 / RX 9070 XT (16 GB × 2, `gfx1201`, TP=2)

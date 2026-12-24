@@ -13,21 +13,33 @@ Shelf 本体および EXL3-INT8 推論基盤の設計・実装は上流作者（
 ## フォークでの主な変更点
 
 1. **Expert Offload（TP=2, EXL3-INT8）**
-   - Mistral 5 MoE の cold エキスパートをホスト RAM へ退避し、VRAM に収まる hot エキスパート数を自動配分（C4 自動予算配分、既定 `SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`）。
-   - 任意のエキスパート頻度プロファイル読込に対応（`SHELF_MISTRAL5_MOE_PROFILE` 指定時のみ有効）。
-2. **AVX-512 CPU 分担 MoE（cold エキスパート CPU 計算 + hot MK 整合）**
-   - `moe_avx2` / `moe_avx512` / ディスパッチャの 3 翻訳単位（3-TU）構成と 3.5bpw（`rate_x2=7`）対応。
-   - TP=2 向けに L3/CCD を分離したスレッドピン留め（`4T + 4T`）を実装し、CPU 分担時も hot 側で MK オフロードカーネル経路を整合。
-3. **N1 融合 `gdp_linear` 既定 ON**
-   - MoE オフロード構成でも `split_k=1` の融合 `gdp_linear` デコードを既定有効化（`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` で無効化可）。
-4. **条件付き既定 ON（`SHELF_MISTRAL5_DECODE_SPLIT=auto`）と競合ガード**
-   - 起動時に AVX-512 全 6 機能（`F/BW/DQ/VL/VNNI/VBMI`）を CPUID 検出し、かつ MoE ワーカー CPU の起動時負荷が `max_busy < 40%` の場合のみ CPU 分担を自動 ON。
-   - 非 AVX-512 CPU・`SHELF_CPU_MOE_ISA=avx2` 指定・高負荷競合時は自動で GPU 経路へフォールバック。明示的に完全 GPU 経路へ戻すには `SHELF_MISTRAL5_DECODE_SPLIT=gpu` を指定。
-5. **Online N-gram Draft**
-   - C2 ゲート付き Online N-gram 可変ドラフト（`k <= 8`、既定 ON：`SHELF_MISTRAL5_NGRAM=1`）。
-6. **C5-light トグル**
-   - cold エキスパート領域の Transparent Hugepage 制御（`SHELF_MISTRAL5_COLD_HUGEPAGE`、既定 `0` = `MADV_NOHUGEPAGE`、検証用オプトイン `=1`）。
+   - **仕組み**: NemoChonk Nano（EXL3-INT8 3.25bpw）の重みは約 40 GiB あり、RX 9070 / 9070 XT（16 GB × 2 = 合計 32 GB VRAM）には収まりません。そこで使用頻度の高い hot エキスパートを VRAM へ常駐（C4 自動予算配分、既定 `SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`）させ、残りの cold エキスパートをホスト RAM に置いて必要時のみ参照します。
+   - **なぜ効くか**: 事前に計測した頻度プロファイル（`SHELF_MISTRAL5_MOE_PROFILE`）と層ごとの不均等割当てにより、発火が偏る層へ重点的に VRAM を配分してホスト RAM からの転送量そのものを大きく減らせます。
+   - **効果の目安**: プロファイル適用時の decode VRAM ヒット率は約 **89.3%**（未指定の均一配置では約 63.6%）へ向上し、未指定比で `dec3` が約 96 → 約 130 tok/s へ改善します。
 
+2. **AVX-512 CPU 分担 MoE（cold エキスパート CPU 計算 + hot MK 整合）**
+   - **仕組み**: cold エキスパートを PCIe 経由で GPU へ運ぶ代わりに、ホスト RAM 上の重みを CPU 側（AVX-512 dequant + GEMV、3-TU 実行時 ISA ディスパッチ、TP=2 向け Disjoint L3/CCD `4T + 4T` ピン留め）で直接計算し、同一層内で GPU 側の hot エキスパート計算（MK オフロードカーネル経路整合済み）と並行実行します。
+   - **なぜ効くか**: PCIe 転送の待ち時間ボトルネックを回避し、DDR5 メモリ帯域と GPU 計算を重ね合わせることで 1 ステップあたりの MoE 処理時間を短縮できます。なお本アプローチは Pyroclast の発想に触発されつつ、コードを一切流用せず Shelf 向けに再実装しています。
+   - **効果の目安**: 明示 `gpu` 経路比で `dec3` **+13.94%**（114.41 → 130.36 tok/s）、`64K Decode` **+15.97%**（103.56 → 120.10 tok/s、Q144 3x ABBA では +15.66%）。
+
+3. **N1 融合 `gdp_linear` 既定 ON**
+   - **仕組み**: MoE オフロード有効時に `gdp_linear` の融合カーネルが無効化され、1 ラウンドあたり 448 回もの個別カーネル起動が発生していた問題を修正し、`split_k=1` の融合カーネルで 64 回へ集約して既定 ON 化しました（`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` で無効化可）。
+   - **なぜ効くか**: デコード時の細粒度なカーネル起動オーバーヘッドと同期待ちを大幅に削れるためです。
+   - **効果の目安**: `dec3` で約 **+10%**（実測 **+9.95%**）の改善。
+
+4. **条件付き既定 ON（`SHELF_MISTRAL5_DECODE_SPLIT=auto`）と競合ガード**
+   - **仕組み**: 起動時に AVX-512 全 6 機能（`F/BW/DQ/VL/VNNI/VBMI`）を CPUID 検出し、かつ MoE ワーカー CPU の起動時負荷が `max_busy < 40%` の場合のみ CPU 分担を自動 ON にします。`SHELF_MISTRAL5_DECODE_SPLIT=gpu` で明示的に OFF（完全 GPU 経路）へ固定できます。
+   - **なぜ効くか**: AVX2 環境で CPU 分担を強制するとかえって遅くなる（実測 `dec3 -18.2%` / `64K -20.1%`）ほか、ワーカーコアに他負荷が重なると大きく失速するため、安全に速くなる条件でのみ自動有効化する設計にしています。
+   - **効果の目安**: 非 AVX-512 環境・`SHELF_CPU_MOE_ISA=avx2`・高負荷競合時は自動で `gpu` 経路へフォールバックし、退行を防ぎます。
+
+5. **Online N-gram Draft**
+   - **仕組み**: 別途ドラフトモデルを持たず、生成済みコンテキストそのものから直近パターンに一致する候補列を引いて投機的デコードに使います（C2 ゲート付き可変長 `k <= 8`、既定 ON：`SHELF_MISTRAL5_NGRAM=1`）。
+   - **なぜ効くか**: VRAM が逼迫する 16 GB × 2 オフロード環境でも追加 VRAM ゼロで 1 ラウンドあたりの受理トークン長を稼げるためです。
+   - **効果の目安**: 追加 VRAM なしで 1 ラウンド平均受理長 約 **2.24〜2.34 tok/round** を維持します。
+
+6. **C5-light トグル（既定 OFF）**
+   - **仕組み**: ホスト RAM 上の cold エキスパート領域に対し、`MADV_NOHUGEPAGE` と Transparent Hugepage（THP）を切り替える実験用トグル（`SHELF_MISTRAL5_COLD_HUGEPAGE`）です。
+   - **なぜ効くか / 現状**: TLB ミス削減を狙った検証項目ですが、実測での効果が小さく安定利得が確認できなかったため、**既定 OFF（`0` = `MADV_NOHUGEPAGE`）のまま**オプトイン検証用として残しています。
 ## 動作環境と前提
 
 - **GPU**: AMD Radeon RX 9070 / RX 9070 XT × 2（16 GB × 2, `gfx1201`, TP=2）
