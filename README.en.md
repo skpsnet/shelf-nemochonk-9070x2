@@ -1,237 +1,91 @@
-# Shelf
+# Shelf — NemoChonk Nano Dual RX 9070 / 9070 XT Fork
 
-[Japanese](README.md) | **English**
+[日本語](README.md) | **English**
 
-Shelf is a lightweight LLM inference engine built from scratch for AMD RDNA4 GPUs (Radeon AI PRO R9700 / `gfx1201`, plus experimental unverified support for Radeon RX 9060 XT / `gfx1200`) with minimal dependencies.
+This repository is a fork of [kusuriya-labs/shelf](https://github.com/kusuriya-labs/shelf) (MIT License, based on commit `4d17155`) focused on running **NemoChonk Nano (`NemoChonk-Nano-95B-A7B-Preview`, Mistral 5 architecture, EXL3-INT8 3.25bpw)** on **dual 16 GB AMD RDNA4 GPUs (Radeon RX 9070 / RX 9070 XT × 2, TP=2)** via host-RAM expert offload and AVX-512 CPU split MoE.
 
-- **Inference on RDNA4** — Shelf's `EXL3-INT8` (`mul24`) format decodes trellis weights directly onto an INT8 grid. Dedicated WMMA kernels and persistent megakernels handle single requests, 16 concurrent streams, and long-context prefill.
-- **Long contexts and KV caching** — Shelf supports `Ngram4`, `Ngram5`, `Ngram6`, and `Ngram8` compression for PLE tables. On a single GPU or with TP, `--kv-vram-tokens` offloads older RotG4 KV pages (`rotg4:k4v4` / `rotg4:k5v4`) to host RAM. A 2Mi-token context requires sufficient memory and a model context limit or YaRN setting that supports that length.
-- **Prefix reuse** — In addition to the radix prefix cache, the optional `kv-tier` backend supports 3 storage tiers (VRAM, host RAM, and NVMe) on a single GPU with one replica (`--prefix-cache 1`, `--kv-tier-dir`).
-- **Speculative decoding** — Supported Qwen models can combine online N-gram speculation with MTP or DFlash2. It is enabled by default for single-GPU MTP. Use `--ngram` with DFlash2. Hy4-flash uses DFly2.
-- **Multi-GPU inference and serving** — Shelf supports TP and data parallelism across replicas (`--data-parallel`). The `shelf-server` API supports Chat Completions, stateless Responses (`POST /v1/responses`), tool calling, and structured outputs. Quantization tools are in `tools/quantize/`.
-- **Image input (Qwen4 / Mistral 5)** — Start `shelf-server` with `--vision` and a vision-capable model to send images alongside text in Chat Completions and [Anthropic Messages](docs/user/server.md#anthropic-messages-api). See [setup and supported image formats](docs/user/server.md#画像入力qwen4-vision--オプトイン).
+All core Shelf inference infrastructure and EXL3-INT8 design are credited to the upstream authors ([kusuriya-labs](https://github.com/kusuriya-labs) — **CopenDeCamp**, **jyohukuchan**). For general Shelf features, supported models, and full documentation, refer to the [upstream README](https://github.com/kusuriya-labs/shelf#readme).
 
-## Fork Changes (Mistral 5 TP=2 Offload / AVX-512 CPU MoE)
+## Fork Changes
 
-This repository is a fork of [kusuriya-labs/shelf](https://github.com/kusuriya-labs/shelf) (MIT License) adding optimizations for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, EXL3-INT8 3.25bpw) host-RAM expert offload on dual 16 GB RDNA4 GPUs (TP=2)**.
+1. **Expert Offload (TP=2, EXL3-INT8)**
+   - Host-RAM offload for cold Mistral 5 MoE experts with C4 automatic hot-expert VRAM budgeting (default `SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`).
+   - Opt-in expert frequency profile loading (active only when `SHELF_MISTRAL5_MOE_PROFILE` is explicitly set).
+2. **AVX-512 CPU Split MoE (Cold Expert CPU Compute + Hot MK Parity)**
+   - 3-translation-unit runtime ISA dispatch (`moe_avx2` / `moe_avx512` / dispatcher) with 3.5bpw (`rate_x2=7`) support.
+   - Disjoint L3/CCD pinning (`4T + 4T`) for TP=2 and hot-expert MK offload kernel parity under `DECODE_SPLIT=cpu`.
+3. **N1 Fused `gdp_linear` Default ON**
+   - Keeps fused `gdp_linear` decode (`split_k=1`) enabled under MoE offload (`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` to disable).
+4. **Conditional Default-ON (`SHELF_MISTRAL5_DECODE_SPLIT=auto`) & Contention Guard**
+   - Auto-enables CPU split decode only when full AVX-512 CPUID (`F/BW/DQ/VL/VNNI/VBMI`) is detected and startup MoE worker CPU load is `< 40%`.
+   - Safely falls back to GPU on non-AVX-512 CPUs, `SHELF_CPU_MOE_ISA=avx2`, or worker CPU contention. Set `SHELF_MISTRAL5_DECODE_SPLIT=gpu` to force GPU-only execution.
+5. **Online N-gram Draft**
+   - C2-gated Online N-gram variable draft (`k <= 8`, default ON via `SHELF_MISTRAL5_NGRAM=1`).
+6. **C5-light Toggle**
+   - Cold-expert Transparent Hugepage control (`SHELF_MISTRAL5_COLD_HUGEPAGE`, default `0` = `MADV_NOHUGEPAGE`, opt-in `=1`).
 
-### Summary of Changes
-- **Policy-B Upstream Re-port (on `4d17155`)**: TP=2 EXL3-INT8 host-RAM MoE offload, C4 automatic hot-expert VRAM budgeting (`SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`), opt-in frequency profile loading (`SHELF_MISTRAL5_MOE_PROFILE`), C2-gated Online N-gram variable draft (`k<=8`), and 3.5bpw (`rate_x2=7`) AVX2 CPU MoE foundation.
-- **N1 Fused `gdp_linear` Decode Default ON**: Keeps fused `gdp_linear` decode (`split_k=1`) active under MoE offload (`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` to disable).
-- **AVX-512 3-TU CPU MoE + Hot MK Parity**: 3-translation-unit runtime ISA dispatch (`moe_avx2` / `moe_avx512` / dispatcher), disjoint L3/CCD 4T+4T pinning for TP=2, and hot-expert MK offload kernel parity in `DECODE_SPLIT=cpu`.
-- **Conditional Default-ON with Contention Guard (`SHELF_MISTRAL5_DECODE_SPLIT=auto`)**: Auto-enables CPU split decode only when full AVX-512 CPUID (`F/BW/DQ/VL/VNNI/VBMI`) is detected and startup worker CPU busyness is `< 40%`; falls back to GPU otherwise. Set `SHELF_MISTRAL5_DECODE_SPLIT=gpu` to force GPU-only execution.
+## Requirements & Scope
 
-### Benchmark Setup & Results (`NemoChonk-Nano-95B` EXL3-INT8 3.25bpw)
-- **Hardware / Runtime**: RX 9070 XT (16 GB) + RX 9070 (16 GB) TP=2 (PCIe Gen5 x8×2), Ryzen 9 9950X3D (DDR5-5600), ROCm 10.1.0, Quiet / P2 / PPT 140W / Swap 0.
-- **3-Run Medians (`auto` vs explicit `gpu`)**: `pf4k 3715.31 tok/s` (`+0.02%`), `dec3 130.36 tok/s` (**`+13.94%`** vs `gpu` `114.41`, `ms/r -15.76%`), `64K pf 3417.76 / dec 120.10 tok/s` (**`+15.97%`** vs `gpu` `103.56`), `8K/16K/32K/128K dec 116.52/127.26/127.64/130.33 tok/s`, **Needle 3/3 (100% PASS) across all contexts**, **PPL `+0.3791%`** vs `gpu` (20-min endurance 0 errors, 64K Needle 17/17).
+- **GPUs**: Dual AMD Radeon RX 9070 / RX 9070 XT (16 GB × 2, `gfx1201`, TP=2)
+- **CPU**: **AVX-512 (`F/BW/DQ/VL/VNNI/VBMI`) CPU recommended** (`>= 12` physical cores with dedicated worker cores recommended; non-AVX-512 CPUs automatically fall back to GPU)
+- **Runtime**: Validated on **ROCm 10.1.0**
+- **Target Weights**: **NemoChonk Nano (`NemoChonk-Nano-95B-A7B-Preview`) EXL3-INT8** (Mistral 5 architecture)
+- **Out-of-Scope Models**: These optimizations target the `mistral5` backend only and **do not directly apply to other models such as Qwen Flash Next (`Qwen3.8-Flash-Next`) or Qwen4**.
 
-### Supported Hardware & Known Limitations
-- **Hardware**: Dual 16 GB AMD RDNA4 (`gfx1201`, TP=2). Auto-ON CPU split requires full AVX-512 (`F/BW/DQ/VL/VNNI/VBMI`); non-AVX-512 hosts safely fall back to GPU. `>= 12` physical cores with dedicated MoE worker cores are recommended.
-- **Limitations**: `DECODE_SPLIT=cpu` is **quality-preserving** rather than bit-exact lossless (BF16 1-ULP differences can shift generation trajectories on some prompts; use `SHELF_MISTRAL5_DECODE_SPLIT=gpu` for exact GPU parity). Validated on **ROCm 10.1.0**. See [docs/user/env_vars.md](docs/user/env_vars.md) for all 20 added environment variables.
-- **Development Process**: Built with AI-assisted development and validated through multi-model adversarial reviews, pre-registered quality/performance gates, unit tests (`test_cpu_moe --gpu`, `test_mistral5_cpu` 1394/1394 PASS), and symmetric ABBA benchmarks.
+## Benchmarks (Queue 148 Final)
 
-## Benchmarks & Launch Examples (R9700 / ROCm 10.2)
+- **Setup**: RX 9070 XT (16 GB) + RX 9070 (16 GB) TP=2 (PCIe Gen5 x8 × 2), Ryzen 9 9950X3D (DDR5-5600), ROCm 10.1.0, Quiet / P2 / PPT 140W / Swap 0, `SHELF_MISTRAL5_DECODE_SPLIT=auto` with `SHELF_MISTRAL5_MOE_PROFILE` set, 3-run median.
+- **Metric Definitions**:
+  - `pf4k`: Prefill throughput on an ~6K-token (6,009-token) Japanese prompt.
+  - `dec3`: Mean decode throughput across 3 short prompts (English I/O, Japanese Raft, Python LRU).
 
-**Benchmark details and reproduction steps** — [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/) | [Japanese](https://jyohukuchan.github.io/r9700-local-llm-bench/)
+| Metric | `auto` (CPU Split ON) | Explicit `gpu` (GPU-only) | Delta |
+|---|---:|---:|---:|
+| `pf4k` Prefill | **3715.31 tok/s** | 3714.60 tok/s | +0.02% |
+| `dec3` Decode | **130.36 tok/s** | 114.41 tok/s | **+13.94%** |
+| `64K` Prefill (60,384 tok) | **3417.76 tok/s** | 3417.34 tok/s | +0.01% |
+| `64K` Decode | **120.10 tok/s** | 103.56 tok/s | **+15.97%** |
 
-### 1× R9700 Throughput and Engine Comparison (`Qwen4-35B-A3B`)
+- Needle-in-a-Haystack across 8K–128K contexts: **3/3 (100% PASS)** at every length (`128K Decode 130.33 tok/s`).
 
-The [December 15, 2026 benchmark (UTC)](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/snapshots/2026-12-15_6c6949d7.json) measured code generation through each engine’s chat API on one Radeon AI PRO R9700 with ROCm 10.2. The concurrency test used `pp2048 → tg1024` with a 512-token thinking budget (thinking off for RAD).
+## Usage Differences
 
-`shelf-server` (`6c6949d7`) used EXL3-INT8 4 bpw, mixed BF16 / INT8 HyperConnection weights, PLE-Ngram4, `rotg4:k4v4` and built-in MTP K=2. The default `SHELF_MCU=auto` enabled GPU-MCU on the headless card. The server was configured for up to 16 requests with prefix caching off. See [measurement details](docs/perf/current.md) for the separate `shelf-bench suite` tests.
+### Build Entry Point
+For full build prerequisites and instructions, see the [upstream README](https://github.com/kusuriya-labs/shelf#readme) and [docs/user/build.md](docs/user/build.md). Minimal build entry point:
 
-In a separate comparison against the official BF16 model, `shelf` achieved **mean KLD of `0.026860` and Top-1 agreement of `95.91%`**. All configurations used 20,841 evaluation positions except YASAKANI, which used 5,351.
-
-**`shelf` decode throughput by concurrency (`c`)**
-
-| Concurrency | Total Decode (tok/s) | Per-User Decode (tok/s/user) |
-|---|---:|---:|
-| `c=1` | **222.9** | 222.9 |
-| `c=2` | **325.5** | 162.8 |
-| `c=4` | **444.6** | 111.2 |
-| `c=8` | **547.9** | 68.5 |
-| `c=16` | **687.4** | 43.0 |
-
-At `c=1`, MTP K=2 was **1.68×** as fast as autoregressive decoding (AR, `132.8 tok/s`). Both runs used `SHELF_MCU=auto`.
-
-**`shelf` throughput by context size (single request, thinking off, MTP K=2, `tg128`)**
-
-| Context Length | Decode (tok/s) | Prefill (tok/s) |
-|---|---:|---:|
-| `2Ki` (2,048) | **245.1** | **8,516** |
-| `16Ki` (16,384) | **215.1** | **8,360** |
-| `128Ki` (131,072) | **207.7** | **8,012** |
-
-**Engine comparison on one R9700, ordered by `c=1` decode throughput**
-
-`shelf_mcu` explicitly sets `SHELF_MCU_MTP=2`, `SHELF_MCU_BATCH_DECODE=1` and `SHELF_MCU_SHARED_WGP=1`. The default `shelf` run enabled the same settings automatically. Decode rates come from the concurrency test. Prefill rates come from the separate 16Ki context test. Parentheses show tok/s per user after each total. A dash (—) means no measurement was available.
-
-| Engine | Decode c=1 (tok/s) | Decode c=4 total (tok/s) | Decode c=16 total (tok/s) | Prefill 16Ki (tok/s) | KLD (Top-1) |
-|---|---:|---:|---:|---:|---:|
-| Radiance | 247.4 | 507.4 (126.8) | 760.1 (47.5) | 9,286 | 0.0208 (96.5%) |
-| `shelf_mcu` (explicit) | 224.0 | 440.1 (110.0) | 679.2 (42.5) | 8,356 | 0.0269 (95.9%) |
-| **shelf** (`6c6949d7`, default `SHELF_MCU=auto`) | **222.9** | **444.6** (111.2) | **687.4** (43.0) | **8,360** | 0.0269 (95.9%) |
-| YASAKANI | 203.0 | — | — | 7,967 | 0.0459 (92.5%) |
-| hipfire | 164.8 | 150.9 (37.7) | — | 5,941 | 0.0371 (95.1%) |
-| RAD (thinking off) | 159.5 | 207.4 (51.9) | 270.9 (16.9) | 2,858 | 0.0270 (95.8%) |
-| TensorFold | 116.6 | 131.7 (32.9) | 173.3 (10.8) | 2,381 | 0.0185 (96.6%) |
-| Strata (Balanced) | 99.4 | 38.0 (9.5) | — | 1,848 | 0.0231 (96.0%) |
-| llama.cpp | 95.8 | 155.5 (38.9) | 148.5 (9.3) | 2,823 | 0.0187 (96.6%) |
-| Strata (GSQ-RCO) | 80.8 | 127.6 (31.9) | — | 2,184 | 0.0395 (94.9%) |
-
-### `shelf` 1× / 2× / 4× R9700 Scaling Measurements
-
-The [2026-12-13 measurements](https://jyohukuchan.github.io/r9700-local-llm-bench-en/data/snapshots/2026-12-13_87def929.json) used `shelf 87def929` (before `SHELF_MCU=auto` became the default), 32 GiB R9700 cards, and EXL3-INT8 4 bpw. For the latest 1× R9700 `Qwen4-35B-A3B` numbers (`6c6949d7`, default `SHELF_MCU=auto`), see the section above. Qwen used `rotg4:k4v4`. Hy4-flash used FP8 Engram tables fully resident in host RAM and DSA/SWA BF16 KV.
-
-Code generation used `pp2048 → tg1024` with a 512-token thinking budget for Qwen and no thinking cap for Hy4-flash. The c=1 results average 2 runs. The c=4 and c=16 results each come from 1 run with speculation enabled. Both the 16Ki and 128Ki measurements used a single request with thinking and speculation disabled (AR, `tg128`).
-
-| Model / Config | Speculative c=1 (AR in parentheses) | Decode c=4 total (tok/s/user) | Decode c=16 total (tok/s/user) | Prefill 16Ki (tok/s) | 128Ki AR Decode (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| **Qwen4-35B-A3B** · 1× R9700 (MTP K=2) | **184.1** (130.5) | 362.5 (90.6) | 542.3 (33.9) | 7,847 | 127.2 |
-| **Qwen4-35B-A3B** · 2× R9700 TP=2 (MTP K=2) | 197.9 (145.8) | **480.4** (120.1) | 738.2 (46.1) | 9,091 | **141.2** |
-| **Qwen3.8-Flash-Next** · 4× R9700 TP=4 Persistent MK (MTP K=2) | **160.7** (110.3) | **327.1** (81.8) | 483.1 (30.2) | 4,001 | **107.3** |
-| **Hy4-Flash** · 4× R9700 TP=4 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
-
-### Automatic parallelism by model and GPU count
-
-List the GPUs with `--device` to select TP based on the model and weight format. Setting `--tensor-parallel` or the server's `--data-parallel` disables automatic selection. See the [model-specific requirements](docs/user/multi-gpu.md).
-
-| GPUs | Model | Automatic selection | Explicit option |
-| --- | --- | --- | --- |
-| **1× R9700** | `Qwen4-35B-A3B` / `Qwen3.8-27B` | Single GPU. The server enables RotG4 and embedded MTP when supported. | Use `--no-mtp --kv-cache-dtype bf16` on the server for BF16 KV without speculation. |
-| **2× / 4× R9700** | `Qwen4-35B-A3B` | **TP=2 / TP=4** for EXL3 and Block FP8 | `--tensor-parallel 4` |
-| **2× / 4× R9700** | `Qwen3.8-Flash-Next` (EXL3) | **TP=2 / TP=4** | `--tensor-parallel 2` |
-| **4× R9700** | `Hy4-Flash` | **TP=4** with a placement table | `--tensor-parallel 4 --placement owners-tp4.json` |
-
-### Build & Run (Qwen4-35B-A3B)
-
-Build:
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSHELF_ROCM_ROOT="$(rocm-sdk path --root)" \
-  -DCMAKE_PREFIX_PATH="$(rocm-sdk path --cmake)" \
-  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$(rocm-sdk path --root)" \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1201
-cmake --build build --parallel
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSHELF_ROCM_ROOT=/opt/rocm/core-10.1 -DSHELF_HIP_GRAPH=ON
+ninja -C build shelf-compute
 ```
 
-> **RX 9060 XT (`gfx1200`) support is experimental and untested on hardware.** [Build](docs/user/build.md) with `-DCMAKE_HIP_ARCHITECTURES=gfx1200`. On 16-WGP cards, Shelf skips the Qwen4 family's 128-CTA cooperative megakernels and GPU-MCU and falls back to the standard HIP Graph and RDNA4 WMMA path.
->
-> **Using the GPU for display as well** (R9700 / RX 9070 XT / RX 9060 XT)? Set a fixed `--arena-gib` value to leave VRAM for the desktop. If you try `SHELF_MCU=1` and notice stuttering, clear any individual GPU-MCU overrides and set `SHELF_MCU=0` or unset `SHELF_MCU` to restore `auto`. [Display settings](docs/user/README.md#画面出力と兼用する場合)
+### Launch Example & Key Added Env Vars (20 Total)
+See [docs/user/env_vars.md](docs/user/env_vars.md) for all 20 added environment variables. Key options:
 
-Download model ([Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw` body + PLE-Ngram [`ple-ngram4` (default) / `ple-ngram6` / `ple-ngram8`]):
-```bash
-MODEL_DIR=models/Qwen4-35B-A3B-EXL3-INT8-4bpw
-hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision 4bpw --local-dir "$MODEL_DIR"
-# For PLE-Ngram, choose ple-ngram4 (default), ple-ngram6, or ple-ngram8
-hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
-    --include 'ngram_manifest.json' --include 'table_*.safetensors' \
-    --local-dir "$MODEL_DIR"
-```
-
-Run (1× R9700 — minimal launch automatically applies the recommended defaults):
-```bash
-./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --port 8123
-```
-
-Launching `shelf-server` with just `--model-dir` automatically selects the recommended serving configuration (see [docs/user/server.md](docs/user/server.md#%E8%B5%B7%E5%8B%95)):
-
-- **KV cache (`--kv-cache-dtype auto`)** — For RotG4-compatible Qwen models (including Qwen4, Qwen3.8-Flash-Next, and Qwen3.8 with `head_dim=256`), the server selects `rotg4:k4v4` with or without `--kv-tier-dir`. It selects `octave` for Hy4-flash and `bf16` for other models.
-- **Built-in MTP** — The server enables MTP automatically when the checkpoint includes the weights, the configuration supports it, and no other speculative option conflicts.
-- **GPU-MCU (`SHELF_MCU=auto` by default)** — For single-GPU `Qwen4-35B-A3B` on `gfx1201`, Shelf enables GPU-MCU when Linux DRM confirms that no display output is active. If an output is active or its state is unknown, Shelf leaves GPU-MCU off and prints a one-time notice to stderr. On 16-WGP `gfx1200` cards, GPU-MCU stays off even with `SHELF_MCU=1`. See [environment variables](docs/user/env_vars.md).
-- **Automatic context sizing (`--max-seq-len auto`)** — The server targets the lower of the model limit and `131072` (at most `2048` for PLaMo 3) and shortens the context to fit the available KV capacity. An explicit `--max-seq-len N` stays fixed. Startup fails if the KV cache does not fit.
-- **Automatic multi-GPU parallelism** — Passing multiple GPUs such as `--device 0,1` or `--device 0,1,2,3` without parallel flags automatically selects the parallel configuration (`TP=2` for 2-GPU EXL3 `Qwen3.8-Flash-Next`, `TP=4` for 4-GPU `Hy4-Flash`). See [docs/user/multi-gpu.md](docs/user/multi-gpu.md) for details.
-
-Individual settings for `SHELF_MCU_MTP`, `SHELF_MCU_BATCH_DECODE`, `SHELF_MCU_BATCH_MTP` and `SHELF_MCU_SHARED_WGP` take precedence even when `SHELF_MCU=0`. Unset them before running either example.
-```bash
-# Force-disable GPU-MCU on a headless GPU
-SHELF_MCU=0 ./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --port 8123
-
-# Opt in to GPU-MCU on a display-attached GPU (32 GiB R9700 example)
-# Note: persistent GPU-MCU kernels may affect desktop display responsiveness
-SHELF_MCU=1 ./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --arena-gib 28 \
-    --port 8123
-```
-
-To run Qwen4 with BF16 KV, MTP disabled, and a fixed 32Ki context, use the following command.
-```bash
-./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --kv-cache-dtype bf16 --no-mtp --max-seq-len 32768 \
-    --port 8123
-```
-
-Examples requesting a 1Mi context on 1× or 2× R9700 (TP=2). See [docs/user/server.md](docs/user/server.md) and [docs/user/multi-gpu.md](docs/user/multi-gpu.md) for L2 Host KV offload (`--kv-vram-tokens`) and multi-replica Data Parallel (`--data-parallel`):
-```bash
-# 1× R9700, 1Mi context
-./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --max-seq-len 1048576 \
-    --port 8123
-
-# 2× R9700, TP=2, 1Mi context
-./build/shelf-server \
-    --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --device 0,1 --tensor-parallel 2 \
-    --max-seq-len 1048576 \
-    --port 8123
-```
-
-> **Recommended Qwen4 Sampling & Reasoning Control**: For Qwen4 models, `shelf-server` defaults to `presence_penalty=1.5` (automatically paired with `post_thinking.presence_penalty=0.0` after `</think>` when thinking is enabled) to discourage repeated tokens during reasoning (override server-wide with `--default-presence-penalty`, or pass `"presence_penalty": 0.0` per request to disable). When capping thinking length, prefer `presence_penalty` + `soft_close` (`reasoning_budget_tokens >= 4096` with default `reasoning_close_mode="soft"`) over small hard thinking budgets (`< 4096`). See [docs/user/server.md](docs/user/server.md) for details.
-
-## Documentation
-
-> The linked documentation is primarily in Japanese.
-
-The canonical references for supported features, design specifications, and performance numbers live in [docs/](docs/README.md). See [AGENTS.md](AGENTS.md) for development philosophy and coding conventions.
-
-### User Guides ([docs/user/](docs/user/README.md))
-
-- [build.md](docs/user/build.md) — Requirements, build steps, CMake options (including `-DSHELF_ENABLE_KV_TIER=ON` and `-DSHELF_KV_TIER_DIR=<path>`), and ROCm troubleshooting
-- [quantize.md](docs/user/quantize.md) — EXL3-INT8 (`mul24`) and `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` (PLE and offline Engram) conversion, verification, and quality checks
-- [compute.md](docs/user/compute.md) — `shelf-compute` (single-shot inference, `--serve-stdio`, MTP / DFlash2 / Online N-gram speculation, Prefix Cache, L2 Host KV offload `--kv-vram-tokens`, and 3-tier `kv-tier` `--kv-tier-dir`)
-- [server.md](docs/user/server.md) — `shelf-server` Chat Completions and OpenAI Responses API (`/v1/responses`), minimal-launch defaults, multi-replica Data Parallel (`--data-parallel` / `ReplicaRouter`), L2 Host KV offload (`--kv-vram-tokens`), and 3-tier KV Prefix Cache (`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`)
-- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash placement, TP=4, Engram, DFly2 speculation, and CPU-hybrid MoE (`--moe-cpu`)
-- [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via TP / DP (`--data-parallel` / `ReplicaRouter`) and per-model support (including Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2` and 4-GPU `TP=4` persistent megakernel)
-- [bench.md](docs/user/bench.md) — `shelf-bench` (`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench)
-- [env_vars.md](docs/user/env_vars.md) — `SHELF_*` environment variable reference (canonical)
-
-### Developer, Performance, and R&D
-
-- [docs/developer/README.md](docs/developer/README.md) — Developer documentation (architecture, runtime, quantization, kernels, and test contracts)
-- [docs/perf/README.md](docs/perf/README.md) — Performance and benchmarks (current numbers, methodology, and quality evaluation)
-  - [Qwen3.8-27B Inference Engine Comparison Report (Single R9700)](docs/perf/engine-compare-qwen38-27b-r9700.en.md)
-- [docs/research/README.md](docs/research/README.md) — R&D records (experiment logs, adoption decisions, and rejection rationale)
-
-## Supported Models & Pre-Quantized Checkpoints
-
-Pre-quantized checkpoints (EXL3-INT8, PLE/Engram Ngram, and DFlash2 / DFly2 drafters) are published in unified Hugging Face repositories (select variants via `--revision`):
-
-- **Hugging Face**: [https://huggingface.co/kusuriya-labs](https://huggingface.co/kusuriya-labs)
-  - [Qwen4-35B-A3B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8): `--revision 4bpw`, `ple-ngram4` (default) / `ple-ngram6` / `ple-ngram8`
-  - [Qwen3.8-Flash-Next-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-Flash-Next-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `ple-ngram4`
-  - [Hy4-flash-EXL3-INT8](https://huggingface.co/kusuriya-labs/Hy4-flash-EXL3-INT8): `--revision 4bpw`, `3.5bpw`, `engram-ngram4` (offline evaluation only, inference requires separate FP8 tables for `--engram-dir`), `dfly-4bpw` (for `--dfly-dir`)
-  - [Qwen3.8-27B-EXL3-INT8](https://huggingface.co/kusuriya-labs/Qwen3.8-27B-EXL3-INT8): `--revision 4bpw`, `3.05bpw`, `dflash2-4bpw`, `dflash2-fp8`
-
-| Model Family | Notable Models | Key Features |
+| Env Var | Default | Description |
 |---|---|---|
-| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8, PLE-`Ngram4` / `Ngram6` / `Ngram8`, MTP / DFlash2 / Online N-gram, L2 Host KV (`--kv-vram-tokens`), `kv-tier`, 1 GPU / 2 GPUs (TP) / 4 GPUs (TP or DP) |
-| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 (4bpw / 3.05bpw) / MXFP4, PLE-`Ngram4`, MTP, 2× GPU (`3.05bpw` `TP=2`), 4× GPU (`TP=4` Persistent Megakernel), single-GPU MoE with CPU offload (`--moe-cpu`) |
-| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8, FP8 Engram, DFly2 (`--dfly-dir`, optional adaptive draft count with `--dfly-adaptive`), 4× GPU (`TP=4`), single-GPU MoE with CPU offload (`--moe-cpu`) |
-| **Qwen3.8 / 3.5** | `Qwen3.8-27B`, etc. | EXL3-INT8 / MXFP4, DFlash2 / MTP / Online N-gram, L2 Host KV, `kv-tier`, TP |
-| **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
-| **Translation** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16 and EXL3-INT8 (verified on `2B` for PLaMo) |
+| `SHELF_MISTRAL5_DECODE_SPLIT` | `auto` | `auto` (AVX-512 + contention guard) / `cpu` / `gpu` (explicit OFF) |
+| `SHELF_MISTRAL5_MOE_PROFILE` | unset | Path to an expert frequency profile. **When unset, Shelf falls back to uniform placement with lower hit rate and slower decode** (e.g. `dec3` ~130 → ~96 tok/s) |
+| `SHELF_MISTRAL5_HOT_HEADROOM_MIB` | `448` | VRAM headroom (MiB) for automatic hot-expert budgeting |
+| `SHELF_MISTRAL5_GDP_LINEAR_FUSED` | `1` | N1 fused `gdp_linear` decode (`0` to disable) |
+| `SHELF_MISTRAL5_NGRAM` | `1` | Online N-gram draft (`0` to disable; `SHELF_MISTRAL5_NGRAM_MAX_K=8`) |
+| `SHELF_CPU_MOE_ISA` | `auto` | CPU MoE ISA selection (`auto` / `avx512` / `avx2`) |
+| `SHELF_CPU_MOE_CCD_PIN` | `1` | Disjoint CCD thread pinning for TP=2 |
+| `SHELF_MISTRAL5_COLD_HUGEPAGE` | `0` | C5-light toggle (`0`=`MADV_NOHUGEPAGE`, `1`=allow THP) |
 
-## Contributors
+```bash
+SHELF_MISTRAL5_MOE_PROFILE=/path/to/moe_profile.txt \
+./build/shelf-compute mistral5 \
+  --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8-3.25bpw \
+  --device 0,1 --tensor-parallel 2 --max-seq-len 131072 --prefix-cache 0
+```
 
-- **jyohukuchan** — EXL3-INT8 development / EXL3-INT8 kernel optimization / structured outputs, etc.
+## Known Limitations
+
+- **Quality-preserving, not bit-exact lossless**: `DECODE_SPLIT=cpu` is designed to be quality-preserving rather than strictly bit-exact lossless vs GPU. Overall PPL delta vs GPU is **`+0.3791%`** (Japanese **`+0.9226%`**, English `+0.1857%`, Code `+0.0311%`); BF16 1-ULP differences can shift generation trajectories on some prompts. Use `SHELF_MISTRAL5_DECODE_SPLIT=gpu` when exact GPU parity is required.
+- **Model & Hardware Scope**: Validated specifically for NemoChonk Nano (Mistral 5, EXL3-INT8) on dual 16 GB RDNA4 GPUs with ROCm 10.1.0. Other model families (such as Qwen Flash Next) and other hardware configurations are out of scope.
+- **AI-Assisted Development Disclosure**: The fork extensions and verification harness were developed with AI assistance and validated through multi-model adversarial reviews, pre-registered quality/performance gates, unit tests (`test_cpu_moe --gpu` 0 mismatch, `test_mistral5_cpu` 1394/1394 PASS), and symmetric ABBA benchmarks.
 
 ## License
 
-MIT — [LICENSE](LICENSE)
+- **Shelf**: **MIT License** ([LICENSE](LICENSE) — preserving upstream `Copyright (c) 2026 kusuriya-labs`)
+- **Bundled third-party (`vendor/BetterBench`)**: **Apache-2.0 License**
