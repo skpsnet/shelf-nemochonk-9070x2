@@ -11,6 +11,25 @@ Shelf is a lightweight LLM inference engine built from scratch for AMD RDNA4 GPU
 - **Multi-GPU inference and serving** — Shelf supports TP and data parallelism across replicas (`--data-parallel`). The `shelf-server` API supports Chat Completions, stateless Responses (`POST /v1/responses`), tool calling, and structured outputs. Quantization tools are in `tools/quantize/`.
 - **Image input (Qwen4 / Mistral 5)** — Start `shelf-server` with `--vision` and a vision-capable model to send images alongside text in Chat Completions and [Anthropic Messages](docs/user/server.md#anthropic-messages-api). See [setup and supported image formats](docs/user/server.md#画像入力qwen4-vision--オプトイン).
 
+## Fork Changes (Mistral 5 TP=2 Offload / AVX-512 CPU MoE)
+
+This repository is a fork of [kusuriya-labs/shelf](https://github.com/kusuriya-labs/shelf) (MIT License) adding optimizations for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, EXL3-INT8 3.25bpw) host-RAM expert offload on dual 16 GB RDNA4 GPUs (TP=2)**.
+
+### Summary of Changes
+- **Policy-B Upstream Re-port (on `4d17155`)**: TP=2 EXL3-INT8 host-RAM MoE offload, C4 automatic hot-expert VRAM budgeting (`SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`), opt-in frequency profile loading (`SHELF_MISTRAL5_MOE_PROFILE`), C2-gated Online N-gram variable draft (`k<=8`), and 3.5bpw (`rate_x2=7`) AVX2 CPU MoE foundation.
+- **N1 Fused `gdp_linear` Decode Default ON**: Keeps fused `gdp_linear` decode (`split_k=1`) active under MoE offload (`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` to disable).
+- **AVX-512 3-TU CPU MoE + Hot MK Parity**: 3-translation-unit runtime ISA dispatch (`moe_avx2` / `moe_avx512` / dispatcher), disjoint L3/CCD 4T+4T pinning for TP=2, and hot-expert MK offload kernel parity in `DECODE_SPLIT=cpu`.
+- **Conditional Default-ON with Contention Guard (`SHELF_MISTRAL5_DECODE_SPLIT=auto`)**: Auto-enables CPU split decode only when full AVX-512 CPUID (`F/BW/DQ/VL/VNNI/VBMI`) is detected and startup worker CPU busyness is `< 40%`; falls back to GPU otherwise. Set `SHELF_MISTRAL5_DECODE_SPLIT=gpu` to force GPU-only execution.
+
+### Benchmark Setup & Results (`NemoChonk-Nano-95B` EXL3-INT8 3.25bpw)
+- **Hardware / Runtime**: RX 9070 XT (16 GB) + RX 9070 (16 GB) TP=2 (PCIe Gen5 x8×2), Ryzen 9 9950X3D (DDR5-5600), ROCm 10.1.0, Quiet / P2 / PPT 140W / Swap 0.
+- **3-Run Medians (`auto` vs explicit `gpu`)**: `pf4k 3715.31 tok/s` (`+0.02%`), `dec3 130.36 tok/s` (**`+13.94%`** vs `gpu` `114.41`, `ms/r -15.76%`), `64K pf 3417.76 / dec 120.10 tok/s` (**`+15.97%`** vs `gpu` `103.56`), `8K/16K/32K/128K dec 116.52/127.26/127.64/130.33 tok/s`, **Needle 3/3 (100% PASS) across all contexts**, **PPL `+0.3791%`** vs `gpu` (20-min endurance 0 errors, 64K Needle 17/17).
+
+### Supported Hardware & Known Limitations
+- **Hardware**: Dual 16 GB AMD RDNA4 (`gfx1201`, TP=2). Auto-ON CPU split requires full AVX-512 (`F/BW/DQ/VL/VNNI/VBMI`); non-AVX-512 hosts safely fall back to GPU. `>= 12` physical cores with dedicated MoE worker cores are recommended.
+- **Limitations**: `DECODE_SPLIT=cpu` is **quality-preserving** rather than bit-exact lossless (BF16 1-ULP differences can shift generation trajectories on some prompts; use `SHELF_MISTRAL5_DECODE_SPLIT=gpu` for exact GPU parity). Validated on **ROCm 10.1.0**. See [docs/user/env_vars.md](docs/user/env_vars.md) for all 20 added environment variables.
+- **Development Process**: Built with AI-assisted development and validated through multi-model adversarial reviews, pre-registered quality/performance gates, unit tests (`test_cpu_moe --gpu`, `test_mistral5_cpu` 1394/1394 PASS), and symmetric ABBA benchmarks.
+
 ## Benchmarks & Launch Examples (R9700 / ROCm 10.2)
 
 **Benchmark details and reproduction steps** — [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/) | [Japanese](https://jyohukuchan.github.io/r9700-local-llm-bench/)

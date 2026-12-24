@@ -11,6 +11,30 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 - **マルチ GPU と配信** — TP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
 - **画像入力（Qwen4 / Mistral 5）** — 画像対応のモデルで `shelf-server` に `--vision` を指定すると、Chat Completions と [Anthropic Messages](docs/user/server.md#anthropic-messages-api) でテキストと画像を一緒に送れます。[設定と画像形式](docs/user/server.md#画像入力qwen4-vision--オプトイン)をご覧ください。
 
+## 本フォークの変更点（Mistral 5 TP=2 Offload / AVX-512 CPU MoE）
+
+本リポジトリは [kusuriya-labs/shelf](https://github.com/kusuriya-labs/shelf)（MIT License）のフォークであり、**RDNA4 16GB×2（TP=2）環境での Mistral 5 Nano（NemoChonk-Nano-95B-A7B-Preview, EXL3-INT8 3.25bpw）ホスト RAM オフロード推論**を高速化する拡張を含んでいます。
+
+### 主な変更点
+- **Policy-B 上流再移植（`4d17155` ベース）**: TP=2 EXL3-INT8 ホスト RAM エキスパートオフロード、C4 hot エキスパート自動予算配分（`SHELF_MISTRAL5_HOT_HEADROOM_MIB=448`）、任意頻度プロファイル読込（`SHELF_MISTRAL5_MOE_PROFILE` 指定時のみ）、C2 ゲート付き Online N-gram 可変ドラフト（`k<=8`）、3.5bpw（`rate_x2=7`）AVX2 CPU MoE 基盤。
+- **N1 `gdp_linear` 融合デコード既定 ON**: オフロード時も `split_k=1` で融合デコードを有効化（`SHELF_MISTRAL5_GDP_LINEAR_FUSED=0` で無効化可）。
+- **AVX-512 3-TU CPU 分担 MoE + hot 側 MK 整合**: `moe_avx2` / `moe_avx512` / ディスパッチャの 3 翻訳単位分割、TP=2 での Disjoint L3/CCD（4T+4T）ピン留め、`DECODE_SPLIT=cpu` 時の hot 側 MK 経路整合。
+- **条件付き既定 ON と競合ガード（`SHELF_MISTRAL5_DECODE_SPLIT=auto`）**: 起動時に AVX-512 全 6 機能（F/BW/DQ/VL/VNNI/VBMI）を CPUID 判定し、かつ MoE ワーカー CPU の起動時負荷が `max_busy < 40%` の場合のみ自動で CPU 分担を有効化します（非対応 CPU・`SHELF_CPU_MOE_ISA=avx2`・高負荷競合時は自動で GPU 経路へフォールバック）。明示的に完全 GPU 経路へ戻すには `SHELF_MISTRAL5_DECODE_SPLIT=gpu` を指定してください。
+
+### ベンチマーク条件と実測結果（NemoChonk-Nano-95B EXL3-INT8 3.25bpw）
+- **検証環境**: Radeon RX 9070 XT (16GB) + RX 9070 (16GB) TP=2（PCIe Gen5 x8×2）、Ryzen 9 9950X3D（DDR5-5600）、ROCm 10.1.0、静穏／P2／PPT 140W／Swap 0。
+- **3 回計測中央値（`SHELF_MISTRAL5_DECODE_SPLIT=auto` vs 明示 `gpu`）**:
+  - `pf4k` (6,009 tok): **`3715.31 tok/s`**（vs `gpu` `3714.60`, `+0.02%`）
+  - `dec3`（短文 3 種平均）: **`130.36 tok/s`**（vs `gpu` `114.41`, **`+13.94%`**、`ms/r -15.76%`）
+  - `64K` (60,384 tok): Prefill `3417.76 tok/s` / Decode **`120.10 tok/s`**（vs `gpu` `103.56`, **`+15.97%`**）
+  - `8K / 16K / 32K / 128K` Decode: `116.52 / 127.26 / 127.64 / 130.33 tok/s`、**Needle 全コンテキスト 3/3（100% PASS）**
+  - **品質（PPL）**: 対 GPU 全体 **`+0.3791%`**（ja `+0.9226%` / en `+0.1857%` / code `+0.0311%`、20 分連続耐久エラー 0、64K Needle 17/17）。
+
+### 対応ハードウェア・推奨環境・既知の制限
+- **対応ハードウェア**: AMD RDNA4 16GB×2（`gfx1201`, TP=2）。CPU 分担の自動 ON には AVX-512 全 6 機能（F/BW/DQ/VL/VNNI/VBMI）が必要（非対応環境では自動的に GPU 経路で動作）。物理 12 コア以上および MoE ワーカーコア専有を推奨（12 コア未満・トポロジー不明時は警告ログを出しつつ安全側に適応）。
+- **既知の制限**: `DECODE_SPLIT=cpu` は **quality-preserving**（品質非劣化）であり、厳密な bit-exact lossless ではありません（BF16 1-ULP 差により一部プロンプトで生成軌道が分岐する場合があります。完全 GPU 一致が必要な場合は `SHELF_MISTRAL5_DECODE_SPLIT=gpu` を使用してください）。検証済みランタイムは **ROCm 10.1.0** です。追加環境変数 20 個の詳細は [docs/user/env_vars.md](docs/user/env_vars.md) を参照してください。
+- **開発・検証プロセス**: 本フォークの拡張は AI 支援により開発し、マルチモデル敵対的レビュー、事前固定ゲート、単体テスト（`test_cpu_moe --gpu`, `test_mistral5_cpu` 1394/1394 PASS）、および対称 ABBA ベンチマークにより検証しています。
+
 ## ベンチマーク・起動例（R9700 / ROCm 10.2）
 
 **ベンチマークの詳細と再現手順** — [日本語](https://jyohukuchan.github.io/r9700-local-llm-bench/) | [English](https://jyohukuchan.github.io/r9700-local-llm-bench-en/)

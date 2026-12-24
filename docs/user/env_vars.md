@@ -63,6 +63,31 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MISTRAL5_MCU_DB_BATCH` | `16` | ドアベル通知をまとめるパケット数（1〜64） |
 | `SHELF_MISTRAL5_MCU_NOBARRIER` | `1` | `0` で独立したノード間のバリア省略を無効化する |
 
+### Mistral 5 TP=2 EXL3-INT8 オフロード・CPU 分担 MoE・N-gram 設定（フォーク追加分）
+
+| 変数名 | 既定値 | 用途 |
+| --- | --- | --- |
+| `SHELF_MISTRAL5_DECODE_SPLIT` | `auto` | オフロード時デコードの cold エキスパート実行先（`auto` / `cpu` / `gpu`）。`auto` は AVX-512 全 6 機能（F/BW/DQ/VL/VNNI/VBMI）を CPUID で検出し、かつ起動時サンプリングで MoE ワーカー CPU 負荷が `max_busy < 40%` の場合のみ `cpu` を自動有効化する（それ以外は `gpu` へフォールバック）。明示 `gpu` で完全 GPU 経路へ固定 |
+| `SHELF_MISTRAL5_PREFILL_SPLIT` | `gpu` | オフロード時プリフィルの cold エキスパート実行先（`gpu` / `hybrid` / `cpu` または `0`） |
+| `SHELF_MISTRAL5_GDP_LINEAR_FUSED` | `1` | `0` でオフロード時の `gdp_linear` 融合デコード（`split_k=1`）を無効化する |
+| `SHELF_MISTRAL5_MK_OFFLOAD` | `both` (`3`) | オフロード時の Megakernel 適用範囲（`0`: 無効、`hot`: hot 側のみ、`cold`: cold 側のみ、`both` / `1`: 両方） |
+| `SHELF_MISTRAL5_HOT_HEADROOM_MIB` | `448` | C4 hot エキスパート VRAM 割当の予約ヘッドルーム（MiB、128〜2048 でクランプ）。`0` / `off` / `false` / `no` で C4 動的割当を無効化 |
+| `SHELF_MISTRAL5_MOE_VRAM_EXPERTS` | 未設定（自動） | 層あたり VRAM 常駐（hot）エキスパート数を明示指定する（0 以上の整数） |
+| `SHELF_MISTRAL5_VRAM_CAP_MIB` | `16179` | C4 hot エキスパート割当時の VRAM 上限（MiB、1024〜65536 でクランプ） |
+| `SHELF_MISTRAL5_MOE_PROFILE` | 未設定（無効） | エキスパート頻度プロファイルファイルのパス。指定時のみ読み込み、hot 配置の優先順位に使う（`0` / `off` / `none` / `false` / `no` または未設定時は既定順 `0..hot-1`） |
+| `SHELF_MISTRAL5_MOE_NONUNIFORM` | `1`（プロファイル指定時） | `SHELF_MISTRAL5_MOE_PROFILE` 指定時の層別不均一 hot 割当。`0` で均一割当へ戻す |
+| `SHELF_MISTRAL5_MOE_FLOOR` | `64` | 不均一 hot 割当時の層あたり最小 hot エキスパート数（0〜`hot_experts`） |
+| `SHELF_MISTRAL5_MOE_PROFILE_DUMP` | 未設定（無効） | 実行時のエキスパート選択頻度を集計し書き出す出力先パス |
+| `SHELF_MISTRAL5_MOE_STATS` | `0` | `1` で実行時の hot/cold 選択統計の収集・出力を有効化する |
+| `SHELF_MISTRAL5_COLD_HUGEPAGE` | `0` | `1` で cold エキスパートのホスト mmap 領域へ `MADV_HUGEPAGE` を適用する（既定 `0` は `MADV_NOHUGEPAGE`） |
+| `SHELF_MISTRAL5_NGRAM` | `1` | C2 ゲート付き Online N-gram 可変ドラフト投機。`0` / `off` / `false` / `no` で無効化 |
+| `SHELF_MISTRAL5_NGRAM_MAX_K` | `8` (`kGdpSnapshotSlots`) | Online N-gram ドラフトの最大先読みトークン数 |
+| `SHELF_MISTRAL5_NGRAM_MIN_ML` | `5` | Online N-gram マッチ成立に必要な最小一致長 |
+| `SHELF_CPU_MOE_ISA` | `auto` | CPU MoE カーネルの命令セット選択（`auto` / `avx512` / `avx2`）。`avx2` を指定すると `DECODE_SPLIT=auto` も `gpu` へフォールバックする |
+| `SHELF_CPU_MOE_CCD_PIN` | TP=2 かつ物理コア `>=2` で `1` | TP=2 時の L3/CCD 分離コアピン留め。`0` で無効化 |
+| `SHELF_CPU_MOE_THREADS_PER_RANK` | 自動（CCD ピン時は最大 `4`） | CPU MoE におけるランクあたりワーカー数（1〜16） |
+| `SHELF_CPU_MOE_PROFILE` | `0` | `1` で CPU MoE の実効帯域・待機時間プロファイル出力を有効化する |
+
 ## 4. Server・Vision・診断・量子化ツール・テスト
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
